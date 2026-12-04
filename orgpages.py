@@ -57,7 +57,7 @@ from zoneinfo import ZoneInfo
 
 CALENDARS_REPO = Path(os.environ.get("CAM_CALENDARS_REPO") or Path(__file__).resolve().parent.parent / "calendars")
 VAULT_ROOT = Path(os.environ.get("CAM_VAULT_ROOT") or Path.home() / "Obsidian Sync" / "Changes Around Me")
-STATUS_URL = "https://raw.githubusercontent.com/changesaroundme/calendars/main/docs/status.json"
+STATUS_URL = "https://calendars.changesaroundme.com/status.json"
 CENTRAL = ZoneInfo("America/Chicago")
 CAPTURE_LINES = 3                 # capture links under a page name (newest first)
 STALE_DAYS = 2                    # warn when status.json is older than this
