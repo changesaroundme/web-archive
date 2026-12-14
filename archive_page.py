@@ -1354,6 +1354,20 @@ def _unchanged(entry, probe):
     return entry["size"] == probe["size"]
 
 
+_STANDINS = {}
+
+
+def _standins(folder):
+    """Paths under this archive root that cloud.py pull made as stand-ins (none on the Mac)."""
+    root = folder.parent.parent
+    if root not in _STANDINS:
+        try:
+            _STANDINS[root] = {str(root / rel) for rel in json.loads((root / ".placeholders.json").read_text())}
+        except (OSError, ValueError):
+            _STANDINS[root] = set()
+    return _STANDINS[root]
+
+
 def fetch_files(folder, items, cap_mb=None, verify=False, types=DOC_TYPES):
     """Download linked documents into a capture folder. Items are URLs or
     (url, preferred_name) pairs. Keeps the server's filename (else the preferred
@@ -1476,7 +1490,11 @@ def fetch_files(folder, items, cap_mb=None, verify=False, types=DOC_TYPES):
                     continue
                 dest = folder / name
                 if dest.exists():
-                    if hashlib.sha256(dest.read_bytes()).hexdigest() == digest:
+                    # A stand-in (cloud.py pull) has the size of the bucket's copy and none
+                    # of its bytes: the same size is the best evidence there is that this
+                    # is that file, as for a file adopted from before the index existed.
+                    standin = str(dest) in _standins(folder) and dest.stat().st_size == len(data)
+                    if standin or hashlib.sha256(dest.read_bytes()).hexdigest() == digest:
                         unchanged += 1
                         if VERBOSE:
                             print(f"  unchanged: {name}" + (" (verified)" if verify else ""))
@@ -1611,12 +1629,30 @@ def run_batch(due_only, opts, registry_path=REGISTRY, captures_path=CAPTURES):
     # Object storage, when configured (R2_BUCKET etc. in the environment): every
     # capture and document goes up under a stable key, and captures.json gains
     # the public URL of each page's newest capture for the sources table.
+    storage_error = ""
     if os.environ.get("R2_BUCKET"):
         try:
             import r2sync
             r2sync.sync(ARCHIVE_ROOT, captures_path)
         except Exception as e:
+            storage_error = f"R2 sync failed: {e}"
             print(f"R2 sync failed (captures are safe locally): {e}")
+    elif os.environ.get("CAM_CLOUD") == "1":
+        storage_error = "R2 is not configured (R2_BUCKET unset), so nothing was saved"
+    # What a watcher needs to know about this run, when asked for (the cloud
+    # job sets CAM_HEALTH_FILE; see cloud.py report).
+    if os.environ.get("CAM_HEALTH_FILE"):
+        health_path = Path(os.environ["CAM_HEALTH_FILE"])
+        health_path.parent.mkdir(parents=True, exist_ok=True)
+        health_path.write_text(json.dumps({
+            "generated": utc_stamp(datetime.now()),
+            "pages": len(pages), "checked": len(pages) - len(skipped),
+            "updated": written,
+            "failed": [{"slug": slug, "error": str(e)[:500]} for slug, e in failed],
+            "documents_failed": len(DOC_FAILURES),
+            "over_cap": [{"url": url, "mb": mb} for url, mb in OVER_CAP],
+            "storage_error": storage_error,
+        }, indent=1) + "\n")
     # The vault's Organizations pages carry these times in their link tables;
     # refresh them from what was just written (orgpages.py) when the vault is here.
     if (VAULT_ROOT / "Organizations").is_dir():
