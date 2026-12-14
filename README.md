@@ -82,7 +82,23 @@ Batch output is compact — one line per tab (`+3 / -1 lines`), one per saved or
 document, a count of unchanged ones — because the full diff is already inside each PDF as
 `changes.diff`; `--verbose` prints it to the log as a single-page run does.
 
-## Running it in a container (the daily job)
+## The daily job in the cloud
+
+Since Dec 2026 the daily job runs on GitHub Actions, from the `cals`
+repository (`.github/workflows/archive.yml`), and R2 is the archive rather
+than a mirror of the Mac's folder. A runner starts empty, so `cloud.py pull`
+first fetches each page's newest capture (the baseline for the change check)
+and each page's document index, and makes empty stand-ins for documents
+already stored. The batch then runs as it does anywhere; with `CAM_CLOUD=1`
+the sync uploads only what is new, saves the indexes back under `_state/`,
+and adds to `archive.json` without rebuilding it. Page failures are written to
+`data/archive-health.json` in `cals` for the scheduled health check.
+`tests/test_cloud.py` covers the round trip.
+
+Only one place should run the daily job. Once the cloud job is on, take the
+Mac's out with `./install.sh remove`; one-off captures on the Mac still work.
+
+## Running it in a container (the Mac job)
 
 Nothing about the job runs natively on the Mac. `Dockerfile` builds an image with
 Python, Playwright's Chromium and pikepdf; `run.sh` runs the script inside it with

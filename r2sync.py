@@ -140,11 +140,22 @@ def _content_type(path: Path) -> str:
     return CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
 
-def plan(root: Path, captures: dict) -> list[dict]:
-    """One entry per local capture / document: {path, key, slug, kind, stamp, name}."""
+def cloud_mode() -> bool:
+    """CAM_CLOUD=1: the folder is a runner's working copy made by cloud.py pull,
+    not the whole archive. See cloud.py."""
+    return os.environ.get("CAM_CLOUD") == "1"
+
+
+def plan(root: Path, captures: dict, skip: frozenset[str] = frozenset(), listed_only: bool = False) -> list[dict]:
+    """One entry per local capture / document: {path, key, slug, kind, stamp, name}.
+    `skip` holds paths never to upload (cloud.py's stand-ins); `listed_only`
+    leaves out folders no registry row points at (in a working copy that is a
+    page whose title changed, not an unlisted archive)."""
     folder_slug = {v.get("folder"): slug for slug, v in captures.get("sources", {}).items() if v.get("folder")}
     out: list[dict] = []
     for folder in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))):
+        if listed_only and folder.name not in folder_slug:
+            continue
         slug = folder_slug.get(folder.name) or f"_unlisted/{folder.name}"
         for pdf in sorted(folder.glob("*.pdf")):
             m = STAMP_RE.match(pdf.name)
@@ -162,6 +173,8 @@ def plan(root: Path, captures: dict) -> list[dict]:
             pass
         fetched = {v["name"]: (v.get("fetched") or "").replace(" ", "-") for v in index.values() if v.get("name")}
         for doc in sorted(p for p in att.iterdir() if p.is_file() and not p.name.startswith(".")):
+            if str(doc) in skip:
+                continue
             m = DOC_STAMP_RE.match(doc.name)
             if m:                                           # a later version already carries its stamp
                 stamp, name = f"{m.group(2)}-{m.group(3)}", m.group(1) + (m.group(4) or "")
@@ -283,7 +296,12 @@ def _sync(root: Path, captures_path: Path, dry_run: bool, verify: bool, purge_ol
     done["step"] = "listing the bucket"
     print("R2: listing the bucket…", flush=True)
     have = existing_keys(s3, bucket)
-    todo = plan(root, captures)
+    cloud = cloud_mode()
+    if cloud:
+        import cloud as cloud_copy
+        todo = plan(root, captures, skip=frozenset(cloud_copy.placeholders(root)), listed_only=True)
+    else:
+        todo = plan(root, captures)
     pending = [item for item in todo if item["key"] not in have]
     done["to_upload"] = len(pending)
     print(f"R2: {len(have):,} object(s) in the bucket, {len(todo):,} local file(s)"
@@ -317,7 +335,22 @@ def _sync(root: Path, captures_path: Path, dry_run: bool, verify: bool, purge_ol
             _put(s3, bucket, item["path"], latest_key, dry_run, verb="refresh")
             refreshed += 1
 
-    if prune_deleted:
+    if cloud:
+        # Each page's document index goes back to the bucket, so the next run
+        # (on a fresh runner) knows which documents it already has.
+        done["step"] = "saving document indexes"
+        folder_slug = {v.get("folder"): slug for slug, v in captures.get("sources", {}).items() if v.get("folder")}
+        saved = 0
+        for folder, slug in sorted(folder_slug.items()):
+            index_path = root / folder / "Attachments" / ".index.json"
+            key = cloud_copy.state_key(slug)
+            if index_path.is_file():                        # small; always written back
+                if not dry_run:
+                    s3.upload_file(str(index_path), bucket, key, ExtraArgs={"ContentType": "application/json"})
+                saved += 1
+        print(f"  document indexes {'to save' if dry_run else 'saved'}: {saved}")
+
+    if prune_deleted and not cloud:
         live = {item["key"] for item in todo}
         doomed = deleted_keys(root, captures) - live
         live_slugs = {item["slug"] for item in todo if item["kind"] == "capture"}
@@ -345,7 +378,20 @@ def _sync(root: Path, captures_path: Path, dry_run: bool, verify: bool, purge_ol
         # archive.json: every capture and document with its public URL, and
         # captures.json: each page's stable latest.pdf link.
         sources: dict[str, dict] = {}
+        if cloud:
+            # A working copy holds one capture per page; the history is what
+            # archive.json already lists. Add to it, never rebuild it.
+            try:
+                sources = {k: v for k, v in json.loads(archive_path.read_text()).get("sources", {}).items()
+                           if isinstance(v, dict)}
+            except (OSError, ValueError, AttributeError):
+                sources = {}
+            for v in sources.values():
+                v.setdefault("captures", []), v.setdefault("files", [])
+        listed = {r.get("url") for v in sources.values() for r in v["captures"] + v["files"]}
         for item in todo:
+            if cloud and public_url(item["key"]) in listed:
+                continue
             entry = sources.setdefault(item["slug"], {"captures": [], "files": []})
             rec = {"stamp": item["stamp"], "url": public_url(item["key"]), "size": item["path"].stat().st_size}
             if item["kind"] == "file":
@@ -355,6 +401,26 @@ def _sync(root: Path, captures_path: Path, dry_run: bool, verify: bool, purge_ol
                 if n is not None:
                     rec["changed_lines"] = n
             entry["captures" if item["kind"] == "capture" else "files"].append(rec)
+        if cloud:
+            # Anything in the bucket that archive.json does not list yet (a
+            # capture the Mac uploaded after archive.json was last committed)
+            # is added from the listing, so the page heals itself.
+            listed = {r.get("url") for v in sources.values() for r in v["captures"] + v["files"]}
+            for key, size in sorted(have.items()):
+                if key.startswith(cloud_copy.STATE_PREFIX) or OLD_SCHEME_RE.search(key) or public_url(key) in listed:
+                    continue
+                fm, cm = cloud_copy.FILE_KEY_RE.match(key), cloud_copy.CAPTURE_KEY_RE.match(key)
+                if fm:
+                    sources.setdefault(fm.group(1), {"captures": [], "files": []})["files"].append(
+                        {"stamp": fm.group(2), "url": public_url(key), "size": size, "name": fm.group(3)})
+                elif cm:
+                    sources.setdefault(cm.group(1), {"captures": [], "files": []})["captures"].append(
+                        {"stamp": cm.group(2), "url": public_url(key), "size": size})
+            for slug, entry in sources.items():
+                stamps = [r["stamp"] for r in entry["captures"]]
+                if stamps and slug not in newest:
+                    entry["latest_key"] = f"{slug}/{max(stamps)}.pdf"
+                    entry["latest"] = public_url(f"{slug}/latest.pdf")
         for slug, item in newest.items():
             sources.setdefault(slug, {"captures": [], "files": []})
             sources[slug]["latest_key"] = item["key"]
